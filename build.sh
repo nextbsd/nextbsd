@@ -1105,18 +1105,36 @@ CFG
     #     gets boot_mutemsgs="YES" (nextbsd#363). RB_VERBOSE is exactly what
     #     that mute exempts, so a -v that arrived would turn the quiet console
     #     off again on this board alone.
-    #   - It does not arrive today. parse_fdt_bootargs() only parses when
-    #     fdt_get_chosen_bootargs() succeeds, and a tryboot with exactly that
-    #     line produced a boot that was not verbose, so the firmware appears
-    #     not to be writing /chosen/bootargs at all (nextbsd-kernel#93). The
-    #     flag was therefore inert -- and would have started working, silently
-    #     and everywhere, the day that was fixed.
+    #   - It used to not arrive at all: the kernel only honoured "FreeBSD:"
+    #     at the very start of the line, and the firmware prepends its own
+    #     parameters (nextbsd-kernel#93). That is fixed, and the line now does
+    #     reach the kernel: measured on a Pi 500+ booting this medium from
+    #     USB, vfs.root.mountfrom from cmdline.txt chose the root
+    #     (nextbsd/nextbsd#757).
     #
-    # The file still ships. It is the first place a human will look to change
-    # a boot flag, and `FreeBSD: -v` is one edit away for anyone debugging.
-    # What it is NOT is a channel to rely on: anything the kernel must have
-    # goes in the compiled-in env instead.
-    echo 'FreeBSD:' > "$BOOTSTAGE/cmdline.txt"
+    # So keep this line to what the medium needs. `FreeBSD: -v` is one edit
+    # away for anyone debugging.
+    #
+    # The root is named by this build's UFS id, not the ufs/ROOTFS label
+    # compiled into the kernel (nextbsd/nextbsd#757). Every NextBSD Pi image
+    # labels its root ROOTFS, so a stick booted on a Pi that also holds an
+    # image on SD or NVMe saw two ufs/ROOTFS providers, and the kernel mounted
+    # whichever came first (measured on a Pi 500+: the stick's kernel on the
+    # SD card's root). glabel names the same file system ufsid/<fs_id[0]>
+    # <fs_id[1]>, unique to this build; fs_id sits 0x90 into the UFS2
+    # superblock, which starts 64 KiB into the partition. The installer
+    # rewrites this line for the disk it installs (vfs.root.mountfrom and
+    # vfs.mountroot.timeout are replaced, other flags kept). The timeout:
+    # a USB stick can attach after the first mount attempt
+    # (nextbsd-userland#658).
+    UFSID=$(od -An -tx4 -j $((65536 + 144)) -N8 "$WORK/rootfs.ufs" | awk 'NF == 2 {printf "%s%s", $1, $2}')
+    MAGIC=$(od -An -tx4 -j $((65536 + 1372)) -N4 "$WORK/rootfs.ufs" | tr -d ' ')
+    if [ "$MAGIC" != 19540119 ] || [ -z "$UFSID" ] || [ "$UFSID" = 0000000000000000 ]; then
+        echo "ERROR: no UFS2 superblock in rootfs.ufs (magic ${MAGIC:-<empty>}); can't name the root by ufsid" >&2
+        exit 1
+    fi
+    echo "FreeBSD: vfs.root.mountfrom=ufs:/dev/ufsid/$UFSID vfs.mountroot.timeout=30" > "$BOOTSTAGE/cmdline.txt"
+    echo "    cmdline.txt: root ufsid/$UFSID"
 
     # 100 MB FAT32. sectors_per_cluster=1 keeps makefs above the 65525-cluster
     # floor that makes it FAT32 rather than silently falling back to FAT16,
