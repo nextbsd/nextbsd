@@ -733,17 +733,22 @@ ls -lh "$WORK/rootfs.ufs"
 #
 #   The BCM2712 bootloader lives in EEPROM: it reads config.txt off the first
 #   FAT partition, picks and patches a DTB (memory size, MAC, the RP1 window)
-#   and starts kernel=. That is u-boot.bin (#693, nextbsd#687): U-Boot provides
-#   the EFI interface the firmware lacks and starts FreeBSD's loader.efi from
-#   this partition, which boots /boot/kernel.RPI5/kernel from the root file
-#   system -- so pkg upgrade updates the kernel, and on a ZFS install the loader
-#   boots the pool's boot environment. kernel8.img is the same kernel for the
-#   firmware to enter directly, kept as a fallback.
+#   and starts kernel=.
+#
+#   This image (install and live media) starts kernel8.img directly, so it
+#   boots from SD, NVMe or a USB stick: the EEPROM firmware reads all three
+#   itself (nextbsd#757). An INSTALLED system boots through u-boot.bin
+#   instead (#693, nextbsd#687): U-Boot provides the EFI interface the firmware
+#   lacks and starts FreeBSD's loader.efi from this partition, which boots
+#   /boot/kernel.RPI5/kernel from the root file system -- so pkg upgrade
+#   updates the kernel, and on a ZFS install the loader boots the pool's boot
+#   environment. The installer (nextbsd-userland do-install.sh) sets that up
+#   from the u-boot.bin and EFI/BOOT this partition carries; the medium itself
+#   doesn't use them. U-Boot can't drive USB on a Pi 5 (it sits behind RP1),
+#   which is why the medium doesn't boot through it.
 #
 #   This lane produces an .img and no .iso: the firmware looks for a FAT
-#   partition holding config.txt, and an ISO 9660 image has neither. U-Boot
-#   can't drive USB on this board (it sits behind RP1), so the image boots from
-#   SD or NVMe, not from a USB stick.
+#   partition holding config.txt, and an ISO 9660 image has neither.
 #
 #   Every boot-critical driver is still compiled into the board kernel, so the
 #   kernel8.img fallback, which has no loader, boots too.
@@ -793,14 +798,12 @@ if [ "$BOARD" = rpi500 ]; then
     fi
     echo "    kernel8.img $(ls -l "$BOOTSTAGE/kernel8.img" | awk '{print $5}') bytes, Image header ok"
 
-    # U-Boot and loader.efi (#687). config.txt below starts u-boot.bin, not
-    # kernel8.img; U-Boot provides the EFI interface the firmware lacks and
-    # starts EFI/BOOT/BOOTAA64.EFI, FreeBSD's loader, from this partition, and
-    # the loader boots /boot/kernel.RPI5/kernel from the root file system.
-    # kernel8.img stays as a manual fallback (kernel=kernel8.img).
-    #
-    # U-Boot can't drive USB on a Pi 5 (it sits behind RP1), so this image
-    # boots from SD or NVMe, not from a USB stick.
+    # U-Boot and loader.efi (#687), for the INSTALLED system. config.txt below
+    # starts kernel8.img, so this medium boots from USB as well as SD and NVMe
+    # (nextbsd#757: U-Boot can't drive USB on a Pi 5, it sits behind RP1). The
+    # installer copies u-boot.bin and EFI/BOOT/BOOTAA64.EFI, FreeBSD's loader,
+    # onto the installed disk and points its config.txt at u-boot.bin, and the
+    # loader boots /boot/kernel.RPI5/kernel from the root file system.
     #
     # u-boot.bin comes from nextbsd-kernel-extensions' continuous-u-boot
     # release (nextbsd-kernel-extensions#41) with its sha256; UBOOT overrides
@@ -924,15 +927,30 @@ if [ "$BOARD" = rpi500 ]; then
 # NextBSD on the Raspberry Pi 500+ (BCM2712).
 #
 # The EEPROM bootloader reads this file, picks and patches a device tree, and
-# starts kernel=: U-Boot, which starts FreeBSD's loader (EFI/BOOT/BOOTAA64.EFI)
-# from this partition, which boots /boot/kernel.RPI5/kernel from the root file
-# system with /boot/loader.conf (nextbsd/nextbsd#687). pkg upgrade updates that
-# kernel. kernel8.img is the same kernel for the firmware to start directly:
-# kernel=kernel8.img here is the fallback, and then cmdline.txt is its
-# command line (the loader path ignores cmdline.txt).
-kernel=u-boot.bin
+# starts kernel=.
+#
+# On this medium that is kernel8.img, the board kernel, which the firmware
+# starts directly with cmdline.txt as its command line. The firmware reads SD,
+# NVMe and USB itself, so the medium boots from any of them (nextbsd/nextbsd#757).
+#
+# An installed system boots differently: the installer sets its kernel= to
+# u-boot.bin, which starts FreeBSD's loader (EFI/BOOT/BOOTAA64.EFI) from that
+# partition, which boots /boot/kernel.RPI5/kernel from the root file system
+# with /boot/loader.conf, so pkg upgrade updates the kernel and boot
+# environments work (nextbsd/nextbsd#687). U-Boot can't drive USB on a Pi 5,
+# which is why the medium doesn't boot through it.
+kernel=kernel8.img
 cmdline=cmdline.txt
 arm_64bit=1
+
+# USB boot on a supply under 5 A. Below 5 A the firmware refuses to boot from
+# USB ("USB boot requires high current (5 volt 5 amp) power supply") and caps
+# the USB ports at 600 mA in total; this lifts the cap to 1.6 A, which a USB
+# stick needs and the Pi 500+'s own 3 A supplies otherwise rule out. The cost:
+# a power-hungry USB device on such a supply can pull the 5 V rail down. The
+# installer leaves this line on the installed disk's config.txt too, where it
+# only raises the port limit.
+usb_max_current_enable=1
 
 # Deliberately NO device_tree= line. The firmware selects the right blob for
 # the board it is running on, from the ones shipped alongside this file --
