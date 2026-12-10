@@ -1094,17 +1094,27 @@ dtparam=pciex1
 CFG
 
     # FreeBSD's FDT bootargs parser takes the "FreeBSD:" prefix and reads what
-    # follows as boot flags. The file ships with none set, so a Pi boots the
-    # way every other NextBSD machine does.
+    # follows as boot flags. The file ships with -M (boot_mutemsgs), so a Pi
+    # booted from this medium is as quiet as every other NextBSD machine.
+    #
+    # -M has to be here, because nothing else on this path can set it
+    # (nextbsd/nextbsd#865): the firmware starts the kernel directly, so no
+    # loader reads nextbsd-overlays' loader.conf.d, and its
+    # boot_mutemsgs="YES" (nextbsd#363) never becomes RB_MUTEMSGS. The kernel's
+    # own parser (subr_boot.c boot_parse_arg) only turns dash flags into
+    # boothowto; a name=value such as boot_mutemsgs=YES just becomes a kenv
+    # variable, and only the loader runs boot_env_to_howto(). Without the
+    # flag, the console was never muted on this medium: a Pi 500+ booted
+    # from the USB image showed the kernel's shutdown text at Restart and
+    # Shut Down, while the same board installed (U-Boot and loader.efi,
+    # which read loader.conf.d) was silent.
     #
     # It used to say "FreeBSD: -v", from when this board was being brought up
     # and its serial log was the only instrument there was. That is no longer
     # the right default, and leaving it was a trap rather than a nicety:
     #
-    #   - The rootfs carries nextbsd-overlays' loader.conf.d, so a Pi already
-    #     gets boot_mutemsgs="YES" (nextbsd#363). RB_VERBOSE is exactly what
-    #     that mute exempts, so a -v that arrived would turn the quiet console
-    #     off again on this board alone.
+    #   - RB_VERBOSE is exactly what the mute exempts, so a -v that arrived
+    #     would turn the quiet console off again on this board alone.
     #   - It used to not arrive at all: the kernel only honoured "FreeBSD:"
     #     at the very start of the line, and the firmware prepends its own
     #     parameters (nextbsd-kernel#93). That is fixed, and the line now does
@@ -1112,8 +1122,8 @@ CFG
     #     USB, vfs.root.mountfrom from cmdline.txt chose the root
     #     (nextbsd/nextbsd#757).
     #
-    # So keep this line to what the medium needs. `FreeBSD: -v` is one edit
-    # away for anyone debugging.
+    # So keep this line to what the medium needs. Replacing -M with -v is one
+    # edit away for anyone debugging.
     #
     # The root is named by this build's UFS id, not the ufs/ROOTFS label
     # compiled into the kernel (nextbsd/nextbsd#757). Every NextBSD Pi image
@@ -1133,7 +1143,7 @@ CFG
         echo "ERROR: no UFS2 superblock in rootfs.ufs (magic ${MAGIC:-<empty>}); can't name the root by ufsid" >&2
         exit 1
     fi
-    echo "FreeBSD: vfs.root.mountfrom=ufs:/dev/ufsid/$UFSID vfs.mountroot.timeout=30" > "$BOOTSTAGE/cmdline.txt"
+    echo "FreeBSD: -M vfs.root.mountfrom=ufs:/dev/ufsid/$UFSID vfs.mountroot.timeout=30" > "$BOOTSTAGE/cmdline.txt"
     echo "    cmdline.txt: root ufsid/$UFSID"
 
     # 100 MB FAT32. sectors_per_cluster=1 keeps makefs above the 65525-cluster
