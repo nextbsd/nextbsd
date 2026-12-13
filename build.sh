@@ -728,6 +728,23 @@ makefs -t ffs -B little \
     "$WORK/rootfs.ufs" "$WORK/rootfs"
 ls -lh "$WORK/rootfs.ufs"
 
+# TRIM (nextbsd/nextbsd#921). makefs has no option for the UFS trim flag, so
+# the root shipped with "trim: disabled" and never told the SD card, SSD or
+# stick which blocks were free. The medium's flash translation layer then
+# keeps copying data that is already deleted, and writes get slower as the
+# medium fills and ages. It only helps where the disk driver passes
+# BIO_DELETE on to the medium (on the Pi, sdda as an SD erase).
+# tunefs takes a disk image file as well as a device (libufs opens regular
+# files), so the flag is set on the file itself, before anything reads its
+# superblock for the ufsid below (tunefs leaves fs_id alone).
+echo "==> tunefs: enable TRIM on the root"
+tunefs -t enable "$WORK/rootfs.ufs"
+tunefs -p "$WORK/rootfs.ufs" 2>&1 | grep -q '^tunefs: trim: (-t) *enabled$' || {
+    echo "ERROR: TRIM is not enabled on rootfs.ufs after tunefs -t enable" >&2
+    tunefs -p "$WORK/rootfs.ufs" >&2 || true
+    exit 1
+}
+
 # ---------------------------------------------------------------------------
 # 6b-rpi. Raspberry Pi 500+ boot partition + MBR image   (BOARD=rpi500)
 #
@@ -1168,13 +1185,50 @@ CFG
     # own Pi images and as the installer lays it out: loader.efi looks for
     # UFS in a label's partitions (#687). The kernel still finds it by its
     # GEOM label, ufs/ROOTFS.
-    mkimg -s bsd -f raw \
+    #
+    # Every partition starts on a 4 MiB boundary (nextbsd/nextbsd#921), as
+    # Raspberry Pi OS puts its FAT at sector 8192. mkimg's defaults packed
+    # them: the FAT at sector 1, the slice at sector 204801 and the root at
+    # byte 104866304, not even 4 KiB aligned. Every 32 KiB UFS block and
+    # 4 KiB fragment then straddled the card's flash page and erase-block
+    # boundaries, so most writes cost the card a read-modify-write: an A1
+    # card rated at 500 random writes/s managed 150-200, ~10 ms each.
+    #
+    # How mkimg places partitions (usr.bin/mkimg, FreeBSD 15.1):
+    #   - bsd rounds each start up to the physical block size, so -P 4m
+    #     moves freebsd-ufs from sector 16 (after the 8 KiB boot block) to
+    #     4 MiB into the slice, and the label and the rest of the slice
+    #     stay as they were.
+    #   - mbr rounds starts only to the track (-T, 1 sector here) and
+    #     ignores -P, so each start is given as an absolute byte offset
+    #     (":=<file>:<offset>"). The slice starts at the end of the FAT
+    #     rounded up to the next 4 MiB, which makefs's exact 100 MiB makes
+    #     104 MiB, and still holds if the FAT's size ever changes.
+    ALIGN=4194304
+    FAT_START=$ALIGN
+    FAT_BYTES=$(wc -c < "$WORK/rpiboot.img" | tr -d ' ')
+    SLICE_START=$(( (FAT_START + FAT_BYTES + ALIGN - 1) / ALIGN * ALIGN ))
+    mkimg -s bsd -f raw -P "$ALIGN" \
         -p freebsd-ufs:="$WORK/rootfs.ufs" \
         -o "$WORK/rootslice.img"
     mkimg -s mbr -f raw \
-        -p fat32lba:="$WORK/rpiboot.img" \
-        -p freebsd:="$WORK/rootslice.img" \
+        -p fat32lba:="$WORK/rpiboot.img:$FAT_START" \
+        -p freebsd:="$WORK/rootslice.img:$SLICE_START" \
         -o "$WORK/$IMG_NAME"
+    # Check the result rather than trust the arithmetic: MBR entries at
+    # 446 + 16 * n, starting LBA at +8 (little-endian); the BSD label at
+    # sector 1 of the slice, partition a's offset at 148 + 4 into it.
+    _lba() { od -An -tu4 -j "$2" -N4 "$1" | tr -d ' '; }
+    _fat=$(_lba "$WORK/$IMG_NAME" $((446 + 8)))
+    _slice=$(_lba "$WORK/$IMG_NAME" $((446 + 16 + 8)))
+    _ufs=$(_lba "$WORK/rootslice.img" $((512 + 148 + 4)))
+    for _s in "$_fat" "$_slice" "$_ufs"; do
+        if [ -z "$_s" ] || [ $((_s % (ALIGN / 512))) -ne 0 ] || [ "$_s" -eq 0 ]; then
+            echo "ERROR: partition not 4 MiB aligned (FAT $_fat, slice $_slice, UFS +$_ufs sectors)" >&2
+            exit 1
+        fi
+    done
+    echo "    FAT at sector $_fat, freebsd slice at $_slice, UFS $_ufs sectors into the slice"
     ls -lh "$WORK/$IMG_NAME"
 
     echo "==> zip disk image"
@@ -1217,6 +1271,13 @@ makefs -t msdos \
 #     partition) AND UEFI (the efi/ESP partition). freebsd-ufs is the
 #     read-write root.
 echo "==> mkimg: GPT disk image"
+# -P 4m: every partition starts on a 4 MiB boundary (nextbsd/nextbsd#921).
+# mkimg's gpt scheme rounds each start up to the physical block size, 512
+# bytes by default, so the partitions used to follow each other at whatever
+# sector the previous one ended on. A root written to a USB stick or SD card
+# that is not aligned to the medium's pages and erase blocks makes every
+# block write cost two. The same rounding pads the image's end to 4 MiB,
+# which only adds a few unwritten (sparse) megabytes.
 # NextBSD-<Variant>-<arch>-<stamp>.img (step 6: 27.0.0-<build>, or the
 # datestamp). CI boot-tests it and keeps it as a workflow artifact; it isn't
 # published. img-boot-test.sh discovers the member by its .img extension.
@@ -1225,7 +1286,7 @@ IMG_NAME="NextBSD-${VARIANT}-${ARCH}-${IMG_STAMP}.img"
 # fall back to an ESP-only GPT there (same arch split the installer uses).
 if [ -f "$WORK/rootfs/boot/pmbr" ] && [ -f "$WORK/rootfs/boot/gptboot" ]; then
     echo "    (BIOS + UEFI)"
-    mkimg -s gpt -f raw \
+    mkimg -s gpt -f raw -P 4194304 \
         -b "$WORK/rootfs/boot/pmbr" \
         -p freebsd-boot/bootfs:="$WORK/rootfs/boot/gptboot" \
         -p efi/efiboot0:="$WORK/esp.img" \
@@ -1233,7 +1294,7 @@ if [ -f "$WORK/rootfs/boot/pmbr" ] && [ -f "$WORK/rootfs/boot/gptboot" ]; then
         -o "$WORK/$IMG_NAME"
 else
     echo "    (UEFI-only — no BIOS boot blocks present, e.g. arm64)"
-    mkimg -s gpt -f raw \
+    mkimg -s gpt -f raw -P 4194304 \
         -p efi/efiboot0:="$WORK/esp.img" \
         -p freebsd-ufs/ROOTFS:="$WORK/rootfs.ufs" \
         -o "$WORK/$IMG_NAME"
