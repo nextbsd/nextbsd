@@ -392,14 +392,23 @@ if [ "$ASSEMBLY" = pkg ]; then
 #    before pkg installs anything.)
 # ---------------------------------------------------------------------------
 
-# 3b. Seed the pkg-free, admin-owned /etc + loader fragment from nextbsd-overlays.
-#     These are laid down by the assembler, NOT any package, so `pkg upgrade`
-#     never clobbers a user's accounts / SSH / PAM config. Cloned fresh each build
-#     so a new image always carries the current defaults. (They were split out of
-#     the NextBSD-userland package's overlay/ for exactly this reason.)
+# 3b. Seed the admin-owned /etc from nextbsd-overlays. These are laid down by
+#     the assembler, NOT any package, so `pkg upgrade` never clobbers a user's
+#     accounts / SSH / PAM config. Cloned fresh each build so a new image always
+#     carries the current defaults.
+#     The files on its system-files list are the NextBSD-overlays package's
+#     (nextbsd/nextbsd-overlays#43), installed in step 2: they are not copied,
+#     so the image holds exactly what the package database says.
 OVL="$WORK/nextbsd-overlays"
 rm -rf "$OVL"
 git clone --depth 1 https://github.com/nextbsd/nextbsd-overlays "$OVL"
+[ -s "$OVL/system-files" ] || { echo "ERROR: nextbsd-overlays has no system-files list" >&2; exit 1; }
+sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$OVL/system-files" | while IFS= read -r _pat; do
+    ( cd "$OVL/rootfs" && for _f in $_pat; do
+        [ -e "$RF/$_f" ] || [ -L "$RF/$_f" ] || { echo "ERROR: the NextBSD-overlays package did not install /$_f" >&2; exit 1; }
+        rm "$_f"
+    done ) || exit 1
+done || exit 1
 cp -R "$OVL/rootfs/." "$RF/"
 chmod 0600 "$RF/private/etc/master.passwd"
 # sudo refuses a sudoers that is not mode 0440; git stores the overlay's as 0644.
@@ -459,7 +468,7 @@ if [ "$ASSEMBLY" = pkg ]; then
 #    build VM (its own /etc/pkg).
 # ---------------------------------------------------------------------------
 for _pc in pkg.conf pkg/NextBSD.conf; do
-    [ -s "$RF/private/etc/$_pc" ] || { echo "ERROR: nextbsd-overlays seed produced no /private/etc/$_pc" >&2; exit 1; }
+    [ -s "$RF/private/etc/$_pc" ] || { echo "ERROR: no /private/etc/$_pc (nextbsd-overlays)" >&2; exit 1; }
 done
 
 # ---------------------------------------------------------------------------
