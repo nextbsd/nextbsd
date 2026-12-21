@@ -104,9 +104,21 @@ OUT=$ROOT/out
 DIST=$ROOT/distfiles
 RF=$WORK/rootfs
 MIRROR="https://download.freebsd.org/ftp/releases/${ARCH}/${FREEBSD_VERSION}-RELEASE"
-# nextbsd-pkg flat repo: per-arch rolling release tag (continuous-<arch>).
+# The channel this image is built from (nextbsd/nextbsd#697): continuous
+# (main) or beta (the beta branch); the workflow sets NB_CHANNEL from the
+# branch. It picks every release this build downloads: nextbsd-pkg's
+# <channel>-<arch>, the component repos' continuous or beta-build release,
+# nextbsd-overlays' main or beta branch and U-Boot's continuous-u-boot or
+# beta-u-boot.
+NB_CHANNEL=${NB_CHANNEL:-continuous}
+case "$NB_CHANNEL" in
+    continuous) BUILD_RELEASE=continuous OVERLAYS_REF=main ;;
+    beta)       BUILD_RELEASE=beta-build OVERLAYS_REF=beta ;;
+    *) echo "ERROR: NB_CHANNEL must be continuous or beta, not '$NB_CHANNEL'" >&2; exit 1 ;;
+esac
+# nextbsd-pkg flat repo: per-arch release tag (<channel>-<arch>).
 # Used by ASSEMBLY=pkg — every image this repo publishes.
-PKG_REPO_URL="https://github.com/nextbsd/nextbsd-pkg/releases/download/continuous-${ARCH}"
+PKG_REPO_URL="https://github.com/nextbsd/nextbsd-pkg/releases/download/${NB_CHANNEL}-${ARCH}"
 
 # fetch_retry OUT URL: fetch(1) URL to OUT, trying up to 5 times with a
 # growing wait (5, 10, 15, 20 s) between tries, for hosts that answer a
@@ -214,7 +226,7 @@ if [ "$ASSEMBLY" = artifacts ]; then
     # (nextbsd-freebsd-compat scripts/strip-collisions.sh), so a plain
     # extract order is deterministic and last-writer-wins is by design.
     ART="$WORK/art"; mkdir -p "$ART"
-    C=continuous
+    C=$BUILD_RELEASE
     echo "==> fetching component ${C} artifacts ($ARCH) into $ART"
     fetch -o "$ART/nextbsd-base-${ARCH}.tar.gz" \
         "https://github.com/nextbsd/nextbsd-freebsd-compat/releases/download/${C}/nextbsd-base-${ARCH}.tar.gz"
@@ -257,7 +269,7 @@ if [ "$ASSEMBLY" = artifacts ]; then
     [ -f "$ASM" ] || { echo "ERROR: shared assembly $ASM missing (ASSEMBLY=artifacts needs nextbsd-ci checked out at $ROOT/nextbsd-ci)" >&2; exit 1; }
     OVL="$WORK/nextbsd-overlays"
     rm -rf "$OVL"; mkdir -p "$OVL"
-    git clone --depth 1 https://github.com/nextbsd/nextbsd-overlays "$OVL"
+    git clone --depth 1 --branch "$OVERLAYS_REF" https://github.com/nextbsd/nextbsd-overlays "$OVL"
     export WORK RF
     export BASE_TGZ="$ART/nextbsd-base-${ARCH}.tar.gz" \
            KERNEL_TGZ="$ART/nextbsd-kernel-${ARCH}.tar.gz" \
@@ -299,7 +311,7 @@ CONF
     if [ ! -s "$NBPKG_TGZ" ]; then
         mkdir -p "$ROOT/art/tool"
         fetch -o "$NBPKG_TGZ" \
-            "https://github.com/nextbsd/nextbsd-contrib/releases/download/continuous/nextbsd-contrib-pkg-${NBPKG_HOST}.tar.gz"
+            "https://github.com/nextbsd/nextbsd-contrib/releases/download/${BUILD_RELEASE}/nextbsd-contrib-pkg-${NBPKG_HOST}.tar.gz"
     fi
     NBTOOL="$WORK/nbpkg"; mkdir -p "$NBTOOL/root"
     tar -C "$NBTOOL/root" -xzf "$NBPKG_TGZ" ./usr/sbin/pkg-static
@@ -401,7 +413,7 @@ if [ "$ASSEMBLY" = pkg ]; then
 #     so the image holds exactly what the package database says.
 OVL="$WORK/nextbsd-overlays"
 rm -rf "$OVL"
-git clone --depth 1 https://github.com/nextbsd/nextbsd-overlays "$OVL"
+git clone --depth 1 --branch "$OVERLAYS_REF" https://github.com/nextbsd/nextbsd-overlays "$OVL"
 [ -s "$OVL/system-files" ] || { echo "ERROR: nextbsd-overlays has no system-files list" >&2; exit 1; }
 sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$OVL/system-files" | while IFS= read -r _pat; do
     ( cd "$OVL/rootfs" && for _f in $_pat; do
@@ -470,6 +482,17 @@ if [ "$ASSEMBLY" = pkg ]; then
 for _pc in pkg.conf pkg/NextBSD.conf; do
     [ -s "$RF/private/etc/$_pc" ] || { echo "ERROR: no /private/etc/$_pc (nextbsd-overlays)" >&2; exit 1; }
 done
+# NextBSD.conf is a link to the channel's own file (nextbsd/nextbsd#799):
+# nextbsd-overlays' main branch links channels/continuous.conf and its beta
+# branch channels/beta.conf, and the channel files are NextBSD-overlays'.
+# A plain file, a link to another channel or a dangling link (packages from
+# before the channel files) fails here, not on someone's computer.
+_link=$(readlink "$RF/private/etc/pkg/NextBSD.conf" || true)
+[ "$_link" = "channels/${NB_CHANNEL}.conf" ] ||
+    { echo "ERROR: /private/etc/pkg/NextBSD.conf links to '${_link}', not channels/${NB_CHANNEL}.conf" >&2; exit 1; }
+grep -q "releases/download/${NB_CHANNEL}-" "$RF/private/etc/pkg/channels/${NB_CHANNEL}.conf" ||
+    { echo "ERROR: channels/${NB_CHANNEL}.conf does not point at nextbsd-pkg's ${NB_CHANNEL} release" >&2; exit 1; }
+echo "==> channel: ${NB_CHANNEL} (/private/etc/pkg/NextBSD.conf -> ${_link})"
 
 # ---------------------------------------------------------------------------
 # 5b. Bake pkglist.txt packages into the shipped rootfs, so BOTH the published
@@ -832,16 +855,17 @@ if [ "$BOARD" = rpi500 ]; then
     # loader boots /boot/kernel.RPI5/kernel from the root file system.
     #
     # u-boot.bin comes from nextbsd-kernel-extensions' continuous-u-boot
-    # release (nextbsd-kernel-extensions#41) with its sha256; UBOOT overrides
-    # it with a local file.
+    # release (beta-u-boot for Beta; nextbsd-kernel-extensions#41) with its
+    # sha256; UBOOT overrides it with a local file.
     if [ -n "${UBOOT:-}" ]; then
         cp "$UBOOT" "$BOOTSTAGE/u-boot.bin"
     else
-        _ubrel=https://github.com/nextbsd/nextbsd-kernel-extensions/releases/download/continuous-u-boot
-        echo "==> fetching u-boot.bin from nextbsd-kernel-extensions continuous-u-boot"
+        _ubtag=${NB_CHANNEL}-u-boot
+        _ubrel=https://github.com/nextbsd/nextbsd-kernel-extensions/releases/download/$_ubtag
+        echo "==> fetching u-boot.bin from nextbsd-kernel-extensions $_ubtag"
         fetch_retry "$WORK/u-boot.bin.sha256" "$_ubrel/u-boot.bin.sha256" &&
             fetch_retry "$BOOTSTAGE/u-boot.bin" "$_ubrel/u-boot.bin" ||
-            { echo "ERROR: no u-boot.bin from continuous-u-boot (nextbsd-kernel-extensions#41)" >&2; exit 1; }
+            { echo "ERROR: no u-boot.bin from $_ubtag (nextbsd-kernel-extensions#41)" >&2; exit 1; }
         _want=$(awk '{print $1; exit}' "$WORK/u-boot.bin.sha256")
         _got=$(sha256 -q "$BOOTSTAGE/u-boot.bin" 2>/dev/null || sha256sum "$BOOTSTAGE/u-boot.bin" | awk '{print $1}')
         if [ "$_got" != "$_want" ]; then
@@ -929,7 +953,7 @@ if [ "$BOARD" = rpi500 ]; then
     if [ ! -f "$_ovl" ]; then
         echo "==> fetching rpi5-overlays.tar.gz from nextbsd-kernel-extensions-graphics"
         fetch -o "$_ovl" \
-            "https://github.com/nextbsd/nextbsd-kernel-extensions-graphics/releases/download/continuous/rpi5-overlays.tar.gz" \
+            "https://github.com/nextbsd/nextbsd-kernel-extensions-graphics/releases/download/${BUILD_RELEASE}/rpi5-overlays.tar.gz" \
             || { echo "ERROR: no rpi5-overlays.tar.gz from nextbsd-kernel-extensions-graphics; KMS drivers would not bind (nextbsd#429)" >&2; exit 1; }
     fi
     if [ -s "$_ovl" ]; then
