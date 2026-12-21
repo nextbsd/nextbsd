@@ -25,6 +25,15 @@ on:
 permissions:
   contents: read
 
+# The channel (nextbsd/nextbsd#697): the beta branch, and pull requests into
+# it, build Beta images from nextbsd-pkg's beta-<arch> and the components'
+# beta-build releases, and a hand run there publishes beta-server and
+# beta-desktop. Everything else is Continuous, as before. Pushes to beta
+# never build: only main is in the push trigger above.
+env:
+  NB_CHANNEL: ${{ (github.base_ref || github.ref_name) == 'beta' && 'beta' || 'continuous' }}
+  BUILD_RELEASE: ${{ (github.base_ref || github.ref_name) == 'beta' && 'beta-build' || 'continuous' }}
+
 jobs:
   # Decide whether the heavy ISO build is needed. Deny-by-default: the build
   # runs UNLESS every changed file is under tests/ (the boot harness). Any
@@ -164,7 +173,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p art/tool
-          gh release download continuous -R nextbsd/nextbsd-contrib \
+          gh release download "$BUILD_RELEASE" -R nextbsd/nextbsd-contrib \
             --pattern "nextbsd-contrib-pkg-amd64.tar.gz" --dir art/tool --clobber
 
       - name: build ISO inside FreeBSD VM
@@ -194,6 +203,7 @@ jobs:
             export FREEBSD_VERSION=${{ matrix.freebsd }}
             export ARCH=${{ matrix.arch }}
             export IMG_DATE=${{ steps.meta.outputs.date }}
+            export NB_CHANNEL=${{ env.NB_CHANNEL }}
             # Every image this repo publishes assembles from nextbsd-pkg
             # (pkg install NextBSD-server, the Server Preview's meta-package,
             # nextbsd/nextbsd#680, where build.sh falls back to
@@ -327,7 +337,7 @@ jobs:
       - name: fetch the board kernel
         run: |
           set -eu
-          URL=https://github.com/nextbsd/nextbsd-kernel/releases/download/continuous/rpi500-kernel8-arm64.img
+          URL=https://github.com/nextbsd/nextbsd-kernel/releases/download/$BUILD_RELEASE/rpi500-kernel8-arm64.img
           curl -fSL --retry 3 -o kernel8.img "$URL"
           ls -l kernel8.img
           MAGIC=$(dd if=kernel8.img bs=1 skip=56 count=4 2>/dev/null | od -An -tx1 | tr -d ' \n')
@@ -347,7 +357,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p art/tool
-          gh release download continuous -R nextbsd/nextbsd-contrib \
+          gh release download "$BUILD_RELEASE" -R nextbsd/nextbsd-contrib \
             --pattern "nextbsd-contrib-pkg-amd64.tar.gz" --dir art/tool --clobber
 
       - name: build the rpi5 image inside FreeBSD VM
@@ -369,6 +379,7 @@ jobs:
             export BOARD=rpi500
             export KERNEL8=$PWD/kernel8.img
             export IMG_DATE=${{ steps.meta.outputs.date }}
+            export NB_CHANNEL=${{ env.NB_CHANNEL }}
             # Same as the build job above: pkg-assembled from nextbsd-pkg via
             # this repo's own build.sh; nextbsd-ci is boot-tests only.
             export ASSEMBLY=pkg
@@ -730,7 +741,9 @@ jobs:
     # emulator flaking. It carries the same `build_needed` guard as `build`, so
     # it skips exactly when `build` skips -- and that case is already a
     # no-republish via build.result.
-    if: ${{ always() && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.build.result == 'success' && needs['build-rpi5'].result == 'success' && (needs['img-test'].result == 'success' || needs['img-test'].result == 'skipped') }}
+    # Beta (nextbsd/nextbsd#697) publishes only from a hand run on the beta
+    # branch, to beta-server and beta-desktop.
+    if: ${{ always() && ((github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) || (github.ref == 'refs/heads/beta' && github.event_name == 'workflow_dispatch')) && needs.build.result == 'success' && needs['build-rpi5'].result == 'success' && (needs['img-test'].result == 'success' || needs['img-test'].result == 'skipped') }}
     #
     # Deliberately NOT a matrix: one job publishes EVERY leg's artifacts, the
     # Server set to `continuous-server` and the Desktop set to
@@ -742,6 +755,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      SERVER_TAG: ${{ (github.base_ref || github.ref_name) == 'beta' && 'beta-server' || 'continuous-server' }}
+      DESKTOP_TAG: ${{ (github.base_ref || github.ref_name) == 'beta' && 'beta-desktop' || 'continuous-desktop' }}
+      KIND: ${{ (github.base_ref || github.ref_name) == 'beta' && 'Beta' || 'Preview' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -825,17 +842,17 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release delete continuous-server --yes --cleanup-tag \
+          gh release delete "$SERVER_TAG" --yes --cleanup-tag \
             --repo "$GITHUB_REPOSITORY" || true
 
       - name: publish to the Server Preview release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: continuous-server
-          name: Server Preview (continuous)
+          tag_name: ${{ env.SERVER_TAG }}
+          name: ${{ env.KIND == 'Beta' && 'Server Beta' || 'Server Preview (continuous)' }}
           body: |
-            NextBSD Server Preview: the latest build of NextBSD, replaced each
-            time a new build passes its boot test.
+            NextBSD Server ${{ env.KIND }}: the latest ${{ env.NB_CHANNEL }} build of
+            NextBSD, replaced each time a new build passes its boot test.
 
             ${{ steps.version.outputs.server }}
 
@@ -869,34 +886,34 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release edit continuous-server --draft=false --repo "$GITHUB_REPOSITORY"
+          gh release edit "$SERVER_TAG" --draft=false --repo "$GITHUB_REPOSITORY"
           for try in 1 2 3 4 5 6; do
-            n=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/continuous-server" \
+            n=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$SERVER_TAG" \
                   --jq 'if .draft then 0 else [.assets[] | select(.state == "uploaded")] | length end' 2>/dev/null || echo 0)
-            [ "$n" = 4 ] && { echo "continuous-server is public with $n files"; exit 0; }
-            echo "continuous-server: $n public files, want 4 (try $try); waiting"
+            [ "$n" = 4 ] && { echo "$SERVER_TAG is public with $n files"; exit 0; }
+            echo "$SERVER_TAG: $n public files, want 4 (try $try); waiting"
             sleep 10
           done
-          echo "::error::continuous-server is not public with its 4 files"
+          echo "::error::$SERVER_TAG is not public with its 4 files"
           exit 1
 
       - name: delete previous Desktop Preview release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release delete continuous-desktop --yes --cleanup-tag \
+          gh release delete "$DESKTOP_TAG" --yes --cleanup-tag \
             --repo "$GITHUB_REPOSITORY" || true
 
       - name: publish to the Desktop Preview release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: continuous-desktop
-          name: Desktop Preview (continuous)
+          tag_name: ${{ env.DESKTOP_TAG }}
+          name: ${{ env.KIND == 'Beta' && 'Desktop Beta' || 'Desktop Preview (continuous)' }}
           body: |
-            NextBSD Desktop Preview: the latest build of NextBSD with its
-            desktop, replaced each time a new build passes its boot test. It
-            starts the graphical login at boot; the Server Preview is the same
-            system without the desktop.
+            NextBSD Desktop ${{ env.KIND }}: the latest ${{ env.NB_CHANNEL }} build of
+            NextBSD with its desktop, replaced each time a new build passes its
+            boot test. It starts the graphical login at boot; the Server
+            ${{ env.KIND }} is the same system without the desktop.
 
             ${{ steps.version.outputs.desktop }}
 
@@ -930,13 +947,13 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release edit continuous-desktop --draft=false --repo "$GITHUB_REPOSITORY"
+          gh release edit "$DESKTOP_TAG" --draft=false --repo "$GITHUB_REPOSITORY"
           for try in 1 2 3 4 5 6; do
-            n=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/continuous-desktop" \
+            n=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$DESKTOP_TAG" \
                   --jq 'if .draft then 0 else [.assets[] | select(.state == "uploaded")] | length end' 2>/dev/null || echo 0)
-            [ "$n" = 4 ] && { echo "continuous-desktop is public with $n files"; exit 0; }
-            echo "continuous-desktop: $n public files, want 4 (try $try); waiting"
+            [ "$n" = 4 ] && { echo "$DESKTOP_TAG is public with $n files"; exit 0; }
+            echo "$DESKTOP_TAG: $n public files, want 4 (try $try); waiting"
             sleep 10
           done
-          echo "::error::continuous-desktop is not public with its 4 files"
+          echo "::error::$DESKTOP_TAG is not public with its 4 files"
           exit 1
