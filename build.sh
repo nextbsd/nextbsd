@@ -1039,50 +1039,81 @@ max_framebuffers=2
 display_auto_detect=1
 hdmi_force_hotplug=1
 
-# framebuffer_depth is deliberately NOT set here any more (nextbsd#429 follow-up).
+# Boot framebuffer: 32 bpp, from the first frame (E93, nextbsd#1063).
 #
-# It was here because the console runs on the firmware framebuffer: left unset
-# the firmware allocates 16bpp, bcm2835_fbd(4) asks it for 24, and the console
-# comes up with a blue cast and text so dim it is nearly unreadable:
+# On the Pi the GPU firmware sets the display mode before anything of ours
+# runs. U-Boot hands loader.efi that one framebuffer as its GOP, and the
+# kernel console, then VideoCore6KMS, adopt it as it is. So whatever depth the
+# firmware allocates here is the depth of the whole boot, splash to login
+# window, and this file is the only place it can be chosen.
 #
-#   changing fb bpp from 16 to 24
-#   fb0: 1920x1080(1920x1080@0,0) 24bpp     <- wrong, unreadable
-#   keeping existing fb bpp of 32
-#   fb0: 1920x1080(1920x1080@0,0) 32bpp     <- correct
+# Left unset, the firmware allocates 16 bpp (RGB565), and nothing later can
+# change that: SET_DEPTH is answered with the value asked for, but the buffer
+# is never reallocated (measured on a Pi 500+ through /dev/vcio: GET_DEPTH 32,
+# GET_PITCH 3840 at 1920 wide, 4147200 bytes). At 16 bpp the neutral grey
+# splash shows a green tint until vc4 takes over (graphics#146),
+# and the kernel falls back to the depth the stride implies (nextbsd-kernel
+# patches 0033, 0034, 0109).
 #
-# 24bpp is three bytes per pixel with no padding; a driver writing 32-bit
-# pixels into it lands a byte out of alignment on every pixel, which smears
-# the colour channels.
+# With framebuffer_depth=32 the firmware allocates a real 32 bpp buffer, and
+# every stage agrees on it without a fallback:
 #
-# The intent is that KMS owns the display instead, now that VideoCoreKMS
-# autoloads (nextbsd-kernel-extensions-graphics#185) -- at which point the firmware's
-# choice of depth stops mattering because nothing is drawing into its
-# framebuffer.
+#   fb0: keeping existing fb bpp of 32
+#   fb0: 1920x1080(1920x1080@0,0) 32bpp
 #
-# UNVERIFIED ON HARDWARE. The Pi was unreachable when this was written, so the
-# console has not been looked at without this line. The evidence that it may
-# still be needed:
+# This line was removed once (nextbsd#429 follow-up) on the theory that KMS
+# would own the display and the firmware's depth would stop mattering. It
+# doesn't: the boot framebuffer is the firmware's, and E93 makes every later
+# stage adopt it. The original 16-to-24 bpp smear that put it here is fixed in
+# the kernel by 0033 (read the applied depth back, ask for 32 not 24) and 0034
+# (believe the stride), so this line is no longer what keeps the console
+# readable. It's what keeps it 32 bpp and the colours right.
 #
-#   - the firmware allocates the console framebuffer before any kext can load,
-#     so autoload does not change what happens at boot
-#   - KMS does not take over the console. Measured with KMS loaded and
-#     /dev/dri/card0 present, the console was still on the firmware fb:
-#         fb0: <BCM2835 VT framebuffer driver> on simplebus0
-#         VT: initialize with new VT driver "fb"      <- "fb", not "drmfb"
-#     because no fbdev emulation is wired up (drm_fbdev_dma_setup is a stub).
-#   - nextbsd#425, "scfb segfaults on a 16bpp framebuffer (works at 32bpp)",
-#     is open.
+# framebuffer_ignore_alpha=1 makes the top byte padding (XRGB8888) rather than
+# alpha. Nothing on the boot path sets that byte (the console and the splash
+# leave it 0), and the firmware documents ignore_alpha as the companion
+# setting for a 32 bpp framebuffer.
 #
-# If the console comes up dim, blue-cast or blank on a Pi 5 after this change,
-# this line is why, and restoring it is the fix. The real precondition is fbdev
-# emulation so vt(4) moves onto drmfb.
+# [pi4] covers 4B, 400 and CM4; [pi5] covers 5, 500, 500+ and CM5. [all]
+# afterwards so the lines below apply to every board again.
+[pi4]
+framebuffer_depth=32
+framebuffer_ignore_alpha=1
+[pi5]
+framebuffer_depth=32
+framebuffer_ignore_alpha=1
+[all]
 
-# Deliberately NO hardcoded resolution. Forcing hdmi_group/hdmi_mode or
-# framebuffer_width/height WAS measured to be ignored -- the firmware read
-# EDID and chose 1920x1080 over the 720p asked for, which is the better
-# answer and the one that works on someone else's monitor. Note that depth
-# above is the exception: do not generalise "the framebuffer_* settings are
-# ignored" from width and height, which is a mistake already made once.
+# Mode policy: the firmware chooses, nothing here forces a resolution.
+#
+# What the firmware does: it reads the display's EDID over DDC (which works
+# even where hotplug detect doesn't, see hdmi_force_hotplug above) and lights
+# HDMI in a mode of its own choosing. On the Pi 5 that is not always the EDID's
+# preferred mode: graphics#146 saw it run 1920x1080 on a display that prefers
+# 1280x720, and the Pi 500+ that measured fb0 at 1920x1080 here also took a
+# VideoCore6KMS modeset to a native 2560x1440 (whether on the same panel
+# wasn't recorded).
+# The Pi 5 firmware also passes no video= to the kernel
+# (disable_fw_kms_setup defaults to 1 there).
+#
+# Why we keep that rather than force anything:
+#   - forcing hdmi_group/hdmi_mode or framebuffer_width/height was measured
+#     to be ignored -- the firmware read EDID and chose 1920x1080 over the
+#     720p asked for. Those are legacy options. Depth is the exception: do
+#     not generalise "the framebuffer_* settings are ignored" from width and
+#     height, which is a mistake already made once.
+#   - a hardcoded mode is right for one monitor and wrong on everyone else's.
+#   - the firmware's mode is something the boot can adopt unchanged: loader.efi
+#     gets it as its GOP, the kernel as its boot video, and VideoCore6KMS
+#     takes it over without a modeset (nextbsd#1069). Once that lands,
+#     nothing below the WindowServer changes it.
+#   - when it isn't the display's preferred mode, WindowServer makes that
+#     choice once, at start, from the EDID or what's set in Displays
+#     (nextbsd#1074). That's display policy, as on macOS, and it doesn't
+#     belong in the firmware or the driver.
+#
+# If the boot comes up at the wrong size on some display, the fix belongs in
+# nextbsd#1074, not in an hdmi_mode line here.
 
 # No VENDOR dtoverlay= or dtparam= lines. Every overlay in the vendor tree is
 # written against Linux driver bindings; NextBSD reads the same device tree
