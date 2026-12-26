@@ -1069,10 +1069,20 @@ hdmi_force_hotplug=1
 # (believe the stride), so this line is no longer what keeps the console
 # readable. It's what keeps it 32 bpp and the colours right.
 #
+# History to check against on hardware (nextbsd discussion #422, Aug-Sep 2026):
+# while this line was set, a Pi 5 B (rev d04170) and @probonopd's Pi 5 got a
+# black screen, and probonopd's came back with framebuffer_depth=24, while the
+# Pi 500+ needed 32. The black screen turned out to be a separate bug that was
+# fixed in the 2026-09-04 image, after which the same Pi 5 B booted with 32
+# (confirmed in #422). So 32 is believed good on the whole family, but it has
+# only been measured since on the Pi 500+. If a board shows no picture with
+# this change, collect a serial log and the fb0 lines before changing it.
+#
 # framebuffer_ignore_alpha=1 makes the top byte padding (XRGB8888) rather than
 # alpha. Nothing on the boot path sets that byte (the console and the splash
 # leave it 0), and the firmware documents ignore_alpha as the companion
-# setting for a 32 bpp framebuffer.
+# setting for a 32 bpp framebuffer. It was listed as untested on this family
+# in #422; graphics#146 used it on a Pi 5.
 #
 # [pi4] covers 4B, 400 and CM4; [pi5] covers 5, 500, 500+ and CM5. [all]
 # afterwards so the lines below apply to every board again.
