@@ -385,6 +385,31 @@ CONF
         done
         echo "==> desktop: org.nextbsd.WindowServer and org.nextbsd.loginwindow start at boot"
     fi
+
+    # The boot splash comes with the desktop (nextbsd/nextbsd#1136): the
+    # loader boots text unless a loader.conf.d file sets boot_splash="YES",
+    # and only NextBSD-bootloader-splash, which the desktop requires, does.
+    # A Server image has none and boots to a muted text console.
+    _splashers=$(grep -ls '^[[:space:]]*boot_splash[[:space:]]*=' \
+        "$RF"/boot/loader.conf "$RF"/boot/loader.conf.d/*.conf 2>/dev/null | wc -l | tr -d ' ')
+    # A repository published before the package (and the loader change it
+    # ships with) has neither: its loader still shows the splash on its own.
+    if [ "$VARIANT" = Desktop ] && [ -z "$($PKG rquery -r NextBSD '%n' NextBSD-bootloader-splash 2>/dev/null || true)" ]; then
+        echo "==> desktop: the NextBSD repo has no NextBSD-bootloader-splash yet (published before nextbsd/nextbsd#1136); its loader shows the splash unasked"
+    elif [ "$VARIANT" = Desktop ]; then
+        [ "$_splashers" = 1 ] && grep -qsx 'boot_splash="YES"' "$RF/boot/loader.conf.d/bootsplash-enable.conf" || {
+            echo "ERROR: a Desktop image needs exactly one boot_splash setter, /boot/loader.conf.d/bootsplash-enable.conf (NextBSD-bootloader-splash); found $_splashers" >&2
+            exit 1
+        }
+        echo "==> desktop: graphical boot (boot_splash=\"YES\")"
+    else
+        [ "$_splashers" = 0 ] || {
+            echo "ERROR: a Server image boots text, but a loader.conf file sets boot_splash:" >&2
+            grep -ls '^[[:space:]]*boot_splash[[:space:]]*=' "$RF"/boot/loader.conf "$RF"/boot/loader.conf.d/*.conf >&2 || true
+            exit 1
+        }
+        echo "==> server: text boot (no boot_splash)"
+    fi
 fi
 
 # Fail loudly if the assembly laid down nothing (empty rootfs -> later steps
@@ -1178,8 +1203,18 @@ CFG
         echo "ERROR: no UFS2 superblock in rootfs.ufs (magic ${MAGIC:-<empty>}); can't name the root by ufsid" >&2
         exit 1
     fi
-    echo "FreeBSD: -M vfs.root.mountfrom=ufs:/dev/ufsid/$UFSID vfs.mountroot.timeout=30" > "$BOOTSTAGE/cmdline.txt"
-    echo "    cmdline.txt: root ufsid/$UFSID"
+    # The boot splash is opt-in (nextbsd/nextbsd#1136): the loader shows it
+    # only when a loader.conf.d file sets boot_splash="YES", which the
+    # desktop packages ship (NextBSD-bootloader-splash). This medium has no
+    # loader, so the same setting goes on the kernel's command line, where
+    # it becomes the kenv the kernel reads instead: a Desktop medium shows
+    # the splash, a Server medium boots to a muted text console.
+    _splash=
+    if grep -qsx 'boot_splash="YES"' "$WORK"/rootfs/boot/loader.conf.d/*.conf; then
+        _splash=" boot_splash=YES"
+    fi
+    echo "FreeBSD: -M vfs.root.mountfrom=ufs:/dev/ufsid/$UFSID vfs.mountroot.timeout=30${_splash}" > "$BOOTSTAGE/cmdline.txt"
+    echo "    cmdline.txt: root ufsid/$UFSID${_splash:+, boot splash}"
 
     # 100 MB FAT32. sectors_per_cluster=1 keeps makefs above the 65525-cluster
     # floor that makes it FAT32 rather than silently falling back to FAT16,
