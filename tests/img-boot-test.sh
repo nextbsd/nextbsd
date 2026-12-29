@@ -27,7 +27,7 @@ case "$IMG" in
 esac
 
 # Fetch the shared harness at the pinned lockstep tag (absent = first run).
-[ -d nextbsd-ci/.git ] || git clone --depth 1 --branch v0.3.5 \
+[ -d nextbsd-ci/.git ] || git clone --depth 1 --branch v0.3.5-1 \
   https://github.com/nextbsd/nextbsd-ci.git nextbsd-ci
 
 # NB_DESKTOP=1 (Desktop images, nextbsd/nextbsd#678): also check, on the
