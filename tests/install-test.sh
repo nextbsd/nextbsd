@@ -44,7 +44,7 @@ case "$ISO" in
     ;;
 esac
 
-[ -d nextbsd-ci/.git ] || git clone --depth 1 --branch v0.3.5-1 \
+[ -d nextbsd-ci/.git ] || git clone --depth 1 --branch v0.3.13 \
   https://github.com/nextbsd/nextbsd-ci.git nextbsd-ci
 H=nextbsd-ci/harness
 
