@@ -1417,9 +1417,13 @@ MFS="$WORK/mfsroot"
 RF="$WORK/rootfs"
 rm -rf "$MFS"
 mkdir -p "$MFS/dev" "$MFS/media" "$MFS/rofs" "$MFS/cow" \
-         "$MFS/bin" "$MFS/sbin" "$MFS/lib" "$MFS/libexec"
+         "$MFS/bin" "$MFS/sbin" "$MFS/lib" "$MFS/libexec" \
+         "$MFS/usr/bin" "$MFS/etc" "$MFS/var" "$MFS/tmp" "$MFS/net" \
+         "$MFS/boot/kernel"
 cp -p "$RF/libexec/ld-elf.so.1" "$MFS/libexec/"
 MFS_TOOLS="bin/sh bin/sleep bin/ls sbin/mount sbin/umount sbin/mount_cd9660 sbin/mount_unionfs sbin/mdconfig sbin/sysctl"
+# Network boot (net_media in /init) also needs these.
+MFS_TOOLS="$MFS_TOOLS bin/kenv sbin/ifconfig sbin/route sbin/dhclient bin/mkdir usr/bin/fetch"
 for t in $MFS_TOOLS; do
     if [ -f "$RF/$t" ]; then cp -p "$RF/$t" "$MFS/$t"
     else echo "    WARN: mfsroot tool missing in rootfs: $t"; fi
@@ -1462,6 +1466,49 @@ while [ -n "$work" ]; do
     work=$(printf '%s\n' $nextwork | sort -u)
 done
 echo "    mfsroot: $(ls "$MFS"/bin "$MFS"/sbin 2>/dev/null | grep -vc :) tools, $(ls "$MFS"/lib 2>/dev/null | wc -l | tr -d ' ') libs"
+# Network boot: wired drivers, the DHCP client's configuration, and the user it
+# drops to. The PCI NIC drivers are kexts inside rootfs.uzip, which is what the
+# network has to fetch, so the mfsroot carries its own copy. The name is the one
+# ifconfig(8) loads a driver by: `ifconfig em0` loads if_em.ko. vtnet is in the
+# kernel. Each entry is <if_name>:<kext>.
+for e in em:IntelEM igc:Igc ix:IntelIX ixl:IntelIXL re:RealtekRE \
+         bge:BroadcomBGE alc:AtherosALC vmx:IfVmx; do
+    k="$RF/System/Library/Extensions/${e#*:}.kext/Contents/MacOS/${e#*:}"
+    if [ -f "$k" ]; then cp -p "$k" "$MFS/boot/kernel/if_${e%%:*}.ko"
+    else echo "    mfsroot: no ${e#*:}.kext for $ARCH, no network boot on ${e%%:*}"; fi
+done
+for f in passwd group pwd.db; do
+    [ -f "$RF/etc/$f" ] && cp "$RF/etc/$f" "$MFS/etc/$f"
+done
+ln -s /tmp/resolv.conf "$MFS/etc/resolv.conf"
+# Option 93 is the client architecture (RFC 4578), the same number the firmware
+# and iPXE send, so one DHCP rule picks the ISO for all three.
+case "$ARCH" in arm64) _arch93=00:0b ;; *) _arch93=00:07 ;; esac
+cat > "$MFS/etc/dhclient.conf" <<DHEOF
+timeout 20;
+retry 5;
+send option-93 $_arch93;
+request subnet-mask, routers, domain-name-servers, root-path;
+script "/etc/dhclient-script";
+DHEOF
+cat > "$MFS/etc/dhclient-script" <<'DHEOF'
+#!/bin/sh
+# Only what net_media in /init needs: an address, a route, DNS, and root-path.
+PATH=/sbin:/bin
+case "$reason" in
+PREINIT) ifconfig "$interface" up ;;
+BOUND|REBOOT)
+	ifconfig "$interface" inet "$new_ip_address" netmask "$new_subnet_mask" || exit 1
+	for r in $new_routers; do route -q add default "$r"; break; done
+	for d in $new_domain_name_servers; do echo "nameserver $d"; done > /tmp/resolv.conf
+	echo "$new_root_path" > /tmp/root-path
+	;;
+RENEW|REBIND|ARPCHECK|ARPSEND) ;;
+*) exit 1 ;;
+esac
+exit 0
+DHEOF
+chmod 0555 "$MFS/etc/dhclient-script"
 cat > "$MFS/init" <<'INITEOF'
 #!/bin/sh
 #
@@ -1504,7 +1551,73 @@ vlog "NextBSD live root: assembling overlay"
 # wait here, retrying until the label's volume mounts and holds rootfs.uzip.
 MEDIA=/dev/iso9660/NEXTBSD
 MEDIA_WAIT=60
+# Booted over the network (iPXE `sanboot` of this ISO, #288) there is no such
+# volume: the disc iPXE emulated is gone once the kernel runs. So if no local
+# media shows up in NET_AFTER seconds, ask DHCP for the ISO's http:// URL, in the
+# same root-path option iPXE got it from, and download it to memory. As a memory
+# disk it carries the NEXTBSD label too, and the rest of the boot is unchanged.
+# `set nextbsd.netroot=http://...` at the loader prompt names the URL by hand
+# and skips the wait.
+NET_AFTER=15
+NETROOT=$(kenv -q nextbsd.netroot 2>/dev/null)
+net_media() {
+	mount -t tmpfs tmpfs /var 2>/dev/null && mkdir /var/empty /var/run /var/db
+	mount -t tmpfs tmpfs /tmp 2>/dev/null
+	echo "[init] no local NextBSD media yet; trying the network"
+	for d in em igc ix ixl re bge alc vmx; do
+		[ -e "/boot/kernel/if_$d.ko" ] && ifconfig "${d}0" >/dev/null 2>&1
+	done
+	for i in $(ifconfig -l ether); do
+		ifconfig "$i" up
+		w=0
+		while :; do
+			case "$(ifconfig "$i")" in *"status: active"*) break ;; esac
+			w=$((w + 1)); [ "$w" -ge 8 ] && continue 2
+			sleep 1
+		done
+		: > /tmp/root-path
+		: > /var/run/dhclient.pid
+		dhclient -c /etc/dhclient.conf -l /var/db/lease -p /var/run/dhclient.pid "$i" >/tmp/dhclient.log 2>&1 ||
+			while read -r l; do echo "[init] $i: $l"; done < /tmp/dhclient.log
+		url=$NETROOT
+		[ -n "$url" ] || read -r url < /tmp/root-path
+		net_fetch "$url"; rc=$?
+		# Leave the interface as found: the system configures it itself.
+		[ -s /var/run/dhclient.pid ] && read -r p < /var/run/dhclient.pid && kill "$p" 2>/dev/null
+		route -q flush >/dev/null 2>&1
+		for a in $(ifconfig "$i" inet 2>/dev/null); do
+			[ "$prev" = inet ] && ifconfig "$i" inet "$a" delete
+			prev=$a
+		done
+		ifconfig "$i" down
+		[ "$rc" = 0 ] && return 0
+	done
+	return 1
+}
+# net_fetch URL: the ISO at URL as a memory disk.
+net_fetch() {
+	case "$1" in
+	http://*) ;;
+	"") echo "[init] $i: DHCP gave no root-path"; return 1 ;;
+	*) echo "[init] $i: root-path '$1' is not an http:// URL"; return 1 ;;
+	esac
+	size=$(fetch -T 30 -s "$1") || return 1
+	case "$size" in ""|*[!0-9]*) echo "[init] $1: size unknown"; return 1 ;; esac
+	mem=$(sysctl -n hw.physmem)
+	if [ "$mem" -lt $((size + 805306368)) ]; then
+		echo "[init] $1 needs $((size / 1048576 + 768)) MB of memory, this machine has $((mem / 1048576)) MB"
+		return 1
+	fi
+	echo "[init] downloading $1 ($((size / 1048576)) MB) to memory"
+	mount -t tmpfs tmpfs /net || return 1
+	if fetch -T 30 -q -o /net/boot.iso "$1" && mdconfig -a -t vnode -o readonly -f /net/boot.iso -u 2; then
+		return 0
+	fi
+	umount /net
+	return 1
+}
 find_media() {
+	if [ -n "$NETROOT" ]; then net_media; tried=1; fi
 	n=0
 	while :; do
 		if [ -e "$MEDIA" ] && mount -t cd9660 -o ro "$MEDIA" /media 2>/dev/null; then
@@ -1513,13 +1626,19 @@ find_media() {
 		fi
 		n=$((n + 1))
 		[ "$n" -ge "$MEDIA_WAIT" ] && return 1
+		if [ "$n" -ge "$NET_AFTER" ] && [ -z "$tried" ]; then
+			tried=1
+			net_media && n=0
+		fi
 		sleep 1
 	done
 }
 # Without it there is no system to start: say so and hold a shell here, on
 # the console, instead of going on into an empty root and panicking with
 # "Going nowhere without my init!". Exiting the shell looks again.
+tried=
 until find_media; do
+	tried=
 	echo "[init] NextBSD install media not found: no cd9660 volume labelled NEXTBSD with rootfs.uzip on it."
 	echo "[init] labels: $(ls /dev/iso9660 2>/dev/null) | disks: $(sysctl -n kern.disks 2>/dev/null)"
 	echo "[init] Connect the NextBSD media, then exit this shell (^D) to look again."
