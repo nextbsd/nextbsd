@@ -34,6 +34,11 @@ dhcp-option=tag:!arm64,option:root-path,http://192.168.1.1/NextBSD-amd64.iso
 dhcp-option=tag:arm64,option:root-path,http://192.168.1.1/NextBSD-arm64.iso
 ```
 
+- `root-path` must come from the network's DHCP server: turn off the router's
+  DHCP, or set these options there. dnsmasq's proxy-DHCP mode does not deliver
+  `root-path`, and `/init` then says "DHCP gave no root-path".
+- iPXE for x86 is in Debian's and Ubuntu's `ipxe` package; for arm64, use
+  <https://boot.ipxe.org/arm64-efi/ipxe.efi>.
 - The web server must support range requests; nginx and Apache do.
 - The URL must be `http://`. The download is not authenticated, so use this only
   on a network you trust.
@@ -44,3 +49,5 @@ dhcp-option=tag:arm64,option:root-path,http://192.168.1.1/NextBSD-arm64.iso
 - `/init` looks for a local disc or stick for 15 seconds first. To name the URL
   by hand and skip that, enter `set nextbsd.netroot=http://...` and `boot` at the
   loader prompt.
+- On a UEFI machine with a serial port, `/init` may print its messages there
+  and not on the screen. In QEMU, `-serial none` puts them on the screen.
