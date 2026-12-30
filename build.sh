@@ -1583,7 +1583,9 @@ net_media() {
 		[ -n "$url" ] || read -r url < /tmp/root-path
 		net_fetch "$url"; rc=$?
 		# Leave the interface as found: the system configures it itself.
-		[ -s /var/run/dhclient.pid ] && read -r p < /var/run/dhclient.pid && kill "$p" 2>/dev/null
+		# dhclient's pid file has no newline, so read fails though it sets p.
+		p=; read -r p < /var/run/dhclient.pid
+		[ -n "$p" ] && kill "$p" 2>/dev/null
 		route -q flush >/dev/null 2>&1
 		for a in $(ifconfig "$i" inet 2>/dev/null); do
 			[ "$prev" = inet ] && ifconfig "$i" inet "$a" delete
