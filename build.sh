@@ -1500,8 +1500,11 @@ PREINIT) ifconfig "$interface" up ;;
 BOUND|REBOOT)
 	ifconfig "$interface" inet "$new_ip_address" netmask "$new_subnet_mask" || exit 1
 	for r in $new_routers; do route -q add default "$r"; break; done
-	for d in $new_domain_name_servers; do echo "nameserver $d"; done > /tmp/resolv.conf
+	if [ -n "$new_domain_name_servers" ]; then
+		for d in $new_domain_name_servers; do echo "nameserver $d"; done > /tmp/resolv.conf
+	fi
 	echo "$new_root_path" > /tmp/root-path
+	echo "$new_ip_address" > /tmp/address
 	;;
 RENEW|REBIND|ARPCHECK|ARPSEND) ;;
 *) exit 1 ;;
@@ -1576,16 +1579,40 @@ net_media() {
 			sleep 1
 		done
 		: > /tmp/root-path
-		: > /var/run/dhclient.pid
-		dhclient -c /etc/dhclient.conf -l /var/db/lease -p /var/run/dhclient.pid "$i" >/tmp/dhclient.log 2>&1 ||
+		: > /tmp/address
+		# Each run has its own pid file: dhclient's helper process keeps the
+		# file locked a little longer than dhclient itself runs.
+		dhclient -c /etc/dhclient.conf -l /var/db/lease -p "/var/run/$i.1.pid" "$i" >/tmp/dhclient.log 2>&1 ||
 			while read -r l; do echo "[init] $i: $l"; done < /tmp/dhclient.log
 		url=$NETROOT
 		[ -n "$url" ] || read -r url < /tmp/root-path
+		case "$url" in
+		http://*) ;;
+		*)	# The network's DHCP server knows nothing of this. A boot
+			# server next to it (netbootd, Server.app's Network Boot)
+			# may: iPXE hears it, but dhclient takes one server's lease.
+			# So ask again, only for an answer with a root-path, and for
+			# the address just leased, which is all that server gives back.
+			if [ -s /tmp/address ]; then
+				read -r a < /tmp/address
+				dhcp_stop
+				{
+					while read -r l; do
+						case "$l" in timeout*) l="timeout 10;" ;; esac
+						echo "$l"
+					done < /etc/dhclient.conf
+					echo 'send user-class "NextBSD";'
+					echo "send dhcp-requested-address $a;"
+					echo 'require root-path;'
+				} > /tmp/dhclient.conf
+				dhclient -c /tmp/dhclient.conf -l /var/db/lease2 -p "/var/run/$i.2.pid" "$i" >/tmp/dhclient.log 2>&1 ||
+					while read -r l; do echo "[init] $i: $l"; done < /tmp/dhclient.log
+				read -r url < /tmp/root-path
+			fi ;;
+		esac
 		net_fetch "$url"; rc=$?
 		# Leave the interface as found: the system configures it itself.
-		# dhclient's pid file has no newline, so read fails though it sets p.
-		p=; read -r p < /var/run/dhclient.pid
-		[ -n "$p" ] && kill "$p" 2>/dev/null
+		dhcp_stop
 		route -q flush >/dev/null 2>&1
 		for a in $(ifconfig "$i" inet 2>/dev/null); do
 			[ "$prev" = inet ] && ifconfig "$i" inet "$a" delete
@@ -1595,6 +1622,14 @@ net_media() {
 		[ "$rc" = 0 ] && return 0
 	done
 	return 1
+}
+# Stop dhclient on $i. Its pid files have no newline, so read reports failure.
+dhcp_stop() {
+	for f in "/var/run/$i.1.pid" "/var/run/$i.2.pid"; do
+		p=
+		[ -s "$f" ] && read -r p < "$f"
+		[ -n "$p" ] && kill "$p" 2>/dev/null
+	done
 }
 # net_fetch URL: the ISO at URL as a memory disk.
 net_fetch() {

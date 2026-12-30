@@ -34,9 +34,13 @@ dhcp-option=tag:!arm64,option:root-path,http://192.168.1.1/NextBSD-amd64.iso
 dhcp-option=tag:arm64,option:root-path,http://192.168.1.1/NextBSD-arm64.iso
 ```
 
-- `root-path` must come from the network's DHCP server: turn off the router's
-  DHCP, or set these options there. dnsmasq's proxy-DHCP mode does not deliver
-  `root-path`, and `/init` then says "DHCP gave no root-path".
+- Leave the router's DHCP off with this configuration: a network has one DHCP
+  server. dnsmasq's own proxy-DHCP mode does not deliver `root-path`, and `/init`
+  then says "DHCP gave no root-path".
+- To keep the router's DHCP, use a boot server that can work next to it.
+  `/init` asks a second time, with user class `NextBSD` and the address it
+  already has, when the first answer has no `root-path`. Such a server answers
+  that request with the same address and a `root-path`.
 - iPXE for x86 is in Debian's and Ubuntu's `ipxe` package; for arm64, use
   <https://boot.ipxe.org/arm64-efi/ipxe.efi>.
 - The web server must support range requests; nginx and Apache do.
