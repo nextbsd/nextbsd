@@ -1626,7 +1626,23 @@ mfsroot_type="md_image"
 mfsroot_name="/boot/mfsroot.img"
 init_path="/init"
 vfs.root.mountfrom="ufs:/dev/md0"
+# Where the ISO file lies on a Ventoy stick; empty when not booted from one.
+ventoy_map_load="YES"
+ventoy_map_type="ventoy_map"
+ventoy_map_name="/boot/kernel/geom_ventoy.ko"
 LIVEEOF
+# Ventoy boots this ISO as a file on a USB stick, where the kernel can't see
+# it. For an ISO with a /boot/kernel/geom_ventoy.ko, Ventoy looks in that file
+# for the 16 bytes below and writes the ISO's extents on the stick after them
+# as the loader reads it. (Without the file it injects its own module, which is
+# built for FreeBSD 15 and refused by our loader.) So this is not a module but
+# an empty map, for the VENTOY GEOM class in the kernel (nextbsd-kernel
+# src-overlay/sys/geom/ventoy/g_ventoy.c, which has the layout): the magic,
+# then zeros up to Ventoy's sizeof(struct g_ventoy_map), 64 + 40960 * 16 + 16.
+# The path and name are Ventoy's; don't change them.
+VENTOY_MAP="$ISOROOT/boot/kernel/geom_ventoy.ko"
+printf '\104\063\042\021\210\167\146\125\314\273\252\231\000\377\356\335' > "$VENTOY_MAP"
+truncate -s 655440 "$VENTOY_MAP"
 cp "$WORK/rootfs.uzip" "$ISOROOT/rootfs.uzip"
 
 # 7e. Build the bootable cd9660 (BIOS cdboot + UEFI ESP) via the release script
